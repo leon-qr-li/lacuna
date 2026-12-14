@@ -69,7 +69,9 @@ jobs:
           fi
       - name: Every byte of the backup reads back and decrypts
         if: inputs.mode != 'plan'
-        run: restic check --read-data -q && echo "restic check --read-data: no errors"
+        run: |
+          restic check --read-data -q
+          echo "restic check --read-data found no errors"
       - name: Audio bucket holds what the backup refers to
         if: inputs.mode != 'plan'
         run: |
