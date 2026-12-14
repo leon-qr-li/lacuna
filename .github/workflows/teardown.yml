@@ -1,0 +1,86 @@
+name: Take offline
+
+# Takes LACUNA offline and stops its running costs (decision 2026-12-14-offline, deploy/teardown.py).
+#   plan   - list what would be deleted / kept
+#   verify - check the off-site backup in full: newest restic snapshot, every byte readable (check
+#            --read-data), and the audio bucket holds every object the backup's audio_store.json files list
+#   apply  - verify, then delete the server, volume, snapshots, registry, tunnel, DNS, Access apps, tokens.
+#            Refuses unless the newest backup is newer than `backup_after` (ISO time, UTC).
+# Logs are public: only counts, sizes and resource names are printed, never user data or secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: plan | verify | apply
+        required: true
+        default: plan
+        type: choice
+        options: [plan, verify, apply]
+      backup_after:
+        description: apply only - the newest backup must be newer than this UTC time (e.g. 2026-12-14T09:55:00Z)
+        required: false
+        default: ""
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      RESTIC_PASSWORD: ${{ secrets.BACKUP_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan
+        run: python3 deploy/teardown.py plan
+      - name: Install restic
+        if: inputs.mode != 'plan'
+        run: |
+          v=0.18.1
+          curl -fsSL --retry 3 -o /tmp/restic.bz2 \
+            "https://github.com/restic/restic/releases/download/v$v/restic_${v}_linux_amd64.bz2"
+          echo "680838f19d67151adba227e1570cdd8af12c19cf1735783ed1ba928bc41f363d  /tmp/restic.bz2" | sha256sum -c -
+          bunzip2 -c /tmp/restic.bz2 | sudo tee /usr/local/bin/restic >/dev/null
+          sudo chmod +x /usr/local/bin/restic
+      - name: Backup credentials
+        if: inputs.mode != 'plan'
+        run: python3 deploy/ci.py r2-env
+      - name: Newest backup
+        if: inputs.mode != 'plan'
+        env:
+          AFTER: ${{ inputs.backup_after }}
+        run: |
+          last=$(restic snapshots --host lacuna --latest 1 --json -q | jq -r '.[-1].time // empty')
+          [ -n "$last" ] || { echo "::error::no backup found"; exit 1; }
+          echo "newest backup: $last ($(restic snapshots --host lacuna --json -q | jq length) snapshots kept)"
+          restic stats latest --host lacuna --mode restore-size -q | sed -n '/Total/p'
+          restic stats --mode raw-data -q | sed -n '/Total/p'
+          if [ "${{ inputs.mode }}" = apply ]; then
+            [ -n "$AFTER" ] || { echo "::error::apply needs backup_after"; exit 1; }
+            [ "$(date -d "$last" +%s)" -gt "$(date -d "$AFTER" +%s)" ] || {
+              echo "::error::the newest backup is older than $AFTER; nothing deleted"; exit 1; }
+          fi
+      - name: Every byte of the backup reads back and decrypts
+        if: inputs.mode != 'plan'
+        run: restic check --read-data -q && echo "restic check --read-data: no errors"
+      - name: Audio bucket holds what the backup refers to
+        if: inputs.mode != 'plan'
+        run: |
+          d=$(mktemp -d)
+          restic restore latest --host lacuna --target "$d" --include 'audio_store.json' -q
+          endpoint="${RESTIC_REPOSITORY#s3:}"; endpoint="${endpoint%/*}"
+          aws s3api list-objects-v2 --bucket lacuna-audio --endpoint-url "$endpoint" --region auto \
+            --output json > /tmp/audio-keys.json
+          python3 deploy/teardown.py audio-check "$d" /tmp/audio-keys.json
+          python3 -c "import json,sys; c=json.load(open(sys.argv[1])).get('Contents') or []; print(f'audio bucket: {len(c)} objects, {sum(o[\"Size\"] for o in c)/1e9:.2f} GB')" /tmp/audio-keys.json
+          rm -rf "$d"
+      - name: Delete
+        if: inputs.mode == 'apply'
+        run: python3 deploy/teardown.py apply
