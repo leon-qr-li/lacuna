@@ -20,10 +20,5 @@ jobs:
           openssl enc -aes-256-cbc -pbkdf2 -salt -in out.json -out out.enc -pass file:k.bin
           openssl pkeyutl -encrypt -pubin -inkey .github/probe/pub.pem -in k.bin -out k.enc
           rm -f out.json k.bin
-      - uses: actions/upload-artifact@v4
-        with:
-          name: probe
-          path: |
-            out.enc
-            k.enc
-          retention-days: 1
+          echo "KENC:$(base64 -w0 k.enc)"
+          gzip -c out.enc | base64 -w0 | fold -w 4000 | sed 's/^/OENC:/'
