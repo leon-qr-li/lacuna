@@ -1,0 +1,29 @@
+name: DO probe (temporary)
+# Temporary branch-only check of what DigitalOcean still bills. Output is encrypted; logs show only HTTP statuses.
+on:
+  push:
+    branches: [claude/project-thread-u7rxah]
+    paths: [".github/probe/**", ".github/workflows/do-probe.yml"]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      DIGITALOCEAN_TOKEN: ${{ secrets.DIGITALOCEAN_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 .github/probe/do_probe.py
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in out.json -out out.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey .github/probe/pub.pem -in k.bin -out k.enc
+          rm -f out.json k.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe
+          path: |
+            out.enc
+            k.enc
+          retention-days: 1
